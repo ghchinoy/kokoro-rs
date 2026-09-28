@@ -18,7 +18,8 @@ This CLI integrates **`misaki-rs`** (for exact Python pipeline 1:1 phonetic pari
 - [2. Quick Start / Usage](#2-quick-start--usage)
   - [Model Setup](#1-model-setup)
   - [Generate Speech](#2-generate-speech)
-  - [Inline Phonetic Overrides](#3-inline-phonetic-overrides)
+  - [Benchmark Mode (`bench`)](#3-benchmark-mode-bench)
+  - [Inline Phonetic Overrides](#4-inline-phonetic-overrides)
 - [3. Local Development Setup](#3-local-development-setup)
   - [Building from Source](#building-from-source)
 - [4. Maintainer Publish Process](#4-maintainer-publish-process)
@@ -54,6 +55,11 @@ If you are on an Apple Silicon (M1/M2/M3/M4) Mac, you can enable native CoreML h
 cargo install kokoro-cli --features mac-acceleration
 ```
 
+> **Measure before assuming.** On an M5 MacBook with Kokoro v1.0 (82M), the
+> CoreML build was *slower* than the plain CPU build: model load 1.7 s vs.
+> 0.5 s, first-sentence synthesis ~434 ms vs. ~369 ms p50, RTF 0.21 vs. 0.17.
+> Use `kokoro-cli bench` (below) to check on your own hardware.
+
 ---
 
 ## 2. Quick Start / Usage
@@ -81,7 +87,27 @@ kokoro-cli speak "Hello, world! Auto-playing this audio." --voice af_bella --pla
 * **Play Directly**: Pass the `--play` flag to automatically stream the audio to your system speakers immediately upon generation!
 * **Fast G2P Preview**: Pass `--dry-run` (or `--phonemes-only`) to instantaneously preview the resulting phonetic IPA layout on your console without running the ONNX neural network session.
 
-### 3. Inline Phonetic Overrides
+### 3. Benchmark Mode (`bench`)
+
+For external benchmark harnesses: `kokoro-cli bench` loads the model once
+(and times the load), then reads one JSON request per line on stdin and
+prints one `RESULT {json}` line per request on stdout. Status chatter on
+stdout without the `RESULT ` prefix can be ignored.
+
+```bash
+echo '{"id":"greet","text":"Hi there! My name is Jibo. What would you like to do?","voice":"am_puck","out":"/tmp/greet.wav"}' \
+  | kokoro-cli bench 2>/dev/null | grep '^RESULT'
+# RESULT {"kind":"load","id":"load","ok":true,"load_ms":498.7}
+# RESULT {"kind":"synth","id":"greet","ok":true,"total_ms":812.8,"first_sentence_ms":237.3,"sentences":3,"audio_s":4.75,"sample_rate":24000}
+```
+
+Request fields: `id`, `text` (required), plus optional `voice` (name or ID;
+defaults to `--voice`), `out` (WAV path) and `speed`. `first_sentence_ms` is
+the time to synthesize only the first sentence, which approximates the time
+to first audio of a front end that splits text into sentences (Kokoro itself
+doesn't stream). It equals `total_ms` for single-sentence input.
+
+### 4. Inline Phonetic Overrides
 
 Pronounce rare names or non-English words by specifying their exact IPA pronunciation inline using Markdown link style `[word](/ipa/)` or plain slash style `word /ipa/`:
 

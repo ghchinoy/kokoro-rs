@@ -45,6 +45,12 @@ fn main() {
                 process::exit(1);
             }
         }
+        Commands::Bench(args) => {
+            if let Err(e) = cli::bench::handle_bench(args) {
+                eprintln!("\x1b[31mError: {}\x1b[0m", e);
+                process::exit(1);
+            }
+        }
         Commands::Languages(args) => {
             if let Err(e) = cli::handle_languages(args) {
                 eprintln!("\x1b[31mError: {}\x1b[0m", e);

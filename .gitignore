@@ -71,3 +71,6 @@ Thumbs.db
 
 # Beads / Dolt files (added by bd init)
 .beads/proxieddb/
+
+# Alternate build dirs (e.g. CoreML build for benchmarking)
+target-*/

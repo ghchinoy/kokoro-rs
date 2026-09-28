@@ -6,7 +6,9 @@
 use clap::{Args, Parser, Subcommand};
 use serde::{Deserialize, Serialize}; // Serde is Rust's standard serialization/deserialization framework.
 use std::fs; // The standard filesystem module.
-use std::path::PathBuf; // PathBuf is a dynamically sized, mutable path type (like String, but for file paths).
+use std::path::{Path, PathBuf}; // PathBuf is a dynamically sized, mutable path type (like String, but for file paths).
+
+pub mod bench;
 
 /// A native Rust CLI tool for running Kokoro TTS locally.
 ///
@@ -38,6 +40,27 @@ pub enum Commands {
 
     /// List available languages
     Languages(LanguagesArgs),
+
+    /// Long-lived benchmark mode for external harnesses
+    ///
+    /// Loads the model once (timed), then reads JSON requests from stdin, one per line:
+    /// {"id": "...", "text": "...", "voice": "am_puck", "out": "/tmp/a.wav"}.
+    /// Emits one `RESULT {json}` line per request with total and first-sentence
+    /// synthesis times.
+    Bench(BenchArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct BenchArgs {
+    #[arg(short, long, env = "KOKORO_MODEL_DIR")]
+    pub model_dir: Option<String>,
+
+    /// Default voice when a request omits one
+    #[arg(short, long, default_value = "0")]
+    pub voice: String,
+
+    #[arg(long, default_value_t = false)]
+    pub verbose: bool,
 }
 
 #[derive(Args, Debug)]
@@ -194,6 +217,38 @@ pub fn handle_setup(args: &SetupArgs) -> Result<(), String> {
     Ok(())
 }
 
+/// Resolves a voice given as a numeric ID or a (case-insensitive) name,
+/// preferring an exact name match and falling back to a unique substring match.
+pub fn resolve_voice_id(dir: &Path, voice: &str) -> Result<u32, String> {
+    let voices_json = dir.join("voices.json");
+    let data = fs::read_to_string(&voices_json)
+        .unwrap_or_else(|_| include_str!("../../assets/voices.json").to_string());
+
+    let voices: Vec<VoiceMeta> = serde_json::from_str(&data)
+        .map_err(|e| format!("Failed to parse voices.json: {}", e))?;
+
+    if let Ok(id) = voice.parse::<u32>() {
+        return Ok(id);
+    }
+    let query = voice.to_lowercase();
+    let exact: Vec<&VoiceMeta> = voices.iter().filter(|v| v.name.to_lowercase() == query).collect();
+    match exact.len() {
+        1 => Ok(exact[0].id),
+        0 => {
+            let partial: Vec<&VoiceMeta> = voices.iter().filter(|v| v.name.to_lowercase().contains(&query)).collect();
+            match partial.len() {
+                0 => Err(format!("No voice found matching '{}'", voice)),
+                1 => Ok(partial[0].id),
+                _ => {
+                    let names: Vec<String> = partial.iter().map(|v| v.name.clone()).collect();
+                    Err(format!("Ambiguous voice '{}'. Matched multiple: {:?}", voice, names))
+                }
+            }
+        }
+        _ => Err(format!("Ambiguous voice '{}'. Matched multiple exact names.", voice)),
+    }
+}
+
 pub fn handle_speak(args: &SpeakArgs) -> Result<(), String> {
     if args.dry_run {
         let phonemes = if args.phonemes {
@@ -214,42 +269,7 @@ pub fn handle_speak(args: &SpeakArgs) -> Result<(), String> {
         return Err(format!("Model directory not found: {:?}", dir));
     }
 
-    let data = fs::read_to_string(&voices_json)
-        .unwrap_or_else(|_| include_str!("../../assets/voices.json").to_string());
-    
-    let voices: Vec<VoiceMeta> = serde_json::from_str(&data)
-        .map_err(|e| format!("Failed to parse voices.json: {}", e))?;
-
-    let voice_id: u32 = match args.voice.parse::<u32>() {
-        Ok(id) => id,
-        Err(_) => {
-            let query = args.voice.to_lowercase();
-            // First try an exact match (case-insensitive)
-            let exact_matches: Vec<&VoiceMeta> = voices.iter()
-                .filter(|v| v.name.to_lowercase() == query)
-                .collect();
-
-            if exact_matches.len() == 1 {
-                exact_matches[0].id
-            } else if exact_matches.is_empty() {
-                // If no exact match, try a substring match
-                let partial_matches: Vec<&VoiceMeta> = voices.iter()
-                    .filter(|v| v.name.to_lowercase().contains(&query))
-                    .collect();
-
-                if partial_matches.is_empty() {
-                    return Err(format!("No voice found matching '{}'", args.voice));
-                } else if partial_matches.len() > 1 {
-                    let matched_names: Vec<String> = partial_matches.iter().map(|v| v.name.clone()).collect();
-                    return Err(format!("Ambiguous voice '{}'. Matched multiple: {:?}", args.voice, matched_names));
-                } else {
-                    partial_matches[0].id
-                }
-            } else {
-                return Err(format!("Ambiguous voice '{}'. Matched multiple exact names.", args.voice));
-            }
-        }
-    };
+    let voice_id = resolve_voice_id(&dir, &args.voice)?;
 
     println!("\x1b[34mInitializing TTS with model from {:?}...\x1b[0m", dir);
     
