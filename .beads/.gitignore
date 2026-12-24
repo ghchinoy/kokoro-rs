@@ -18,6 +18,11 @@ push-state.json
 
 # Lock files (various runtime locks)
 *.lock
+*.gate.lock*
+
+# HTTP remote sync state (local-only, per-machine)
+http_target.json
+http_local_metadata.json
 
 # Credential key (encryption key for federation peer auth — never commit)
 .beads-credential-key
@@ -50,6 +55,7 @@ dolt-server.log
 dolt-server.lock
 dolt-server.port
 dolt-server.activity
+dolt-server-config.yaml
 
 # Debug-mode pprof artifacts (written when dolt.debug: true in config.yaml)
 dolt-pprof/

@@ -68,6 +68,7 @@ Thumbs.db
 .dolt/
 *.db
 .beads-credential-key
+*.gate.lock*
 
 # Beads / Dolt files (added by bd init)
 .beads/proxieddb/
