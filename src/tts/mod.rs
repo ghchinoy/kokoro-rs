@@ -155,11 +155,12 @@ impl KokoroEngine {
         f.read_exact(&mut style_bytes)?;
 
         // Convert the raw bytes back into f32s (Kokoro weights are little-endian)
-        let mut style_vector: Vec<f32> = Vec::with_capacity(256);
-        for chunk in style_bytes.chunks_exact(4) {
-            let val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            style_vector.push(val);
-        }
+        let style_vector: Vec<f32> = style_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&chunk| f32::from_le_bytes(chunk))
+            .collect();
 
         // STEP 4: Prepare Input Tensors for ONNX
         // tokens: [1, sequence_length], Int64
