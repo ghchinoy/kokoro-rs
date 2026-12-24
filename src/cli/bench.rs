@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, Write};
 use std::time::Instant;
 
-use super::{get_default_model_dir, resolve_voice_id, BenchArgs};
+use super::{get_default_model_dir, resolve_voice_id, write_wav, BenchArgs};
 
 #[derive(Deserialize)]
 struct BenchRequest {
@@ -104,21 +104,6 @@ pub(crate) fn split_sentences(text: &str) -> Vec<String> {
 
 fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
-}
-
-fn write_wav(path: &str, samples: &[f32]) -> Result<(), String> {
-    let spec = hound::WavSpec {
-        channels: crate::tts::CHANNELS,
-        sample_rate: crate::tts::SAMPLE_RATE,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
-    let mut w = hound::WavWriter::create(path, spec).map_err(|e| e.to_string())?;
-    for &s in samples {
-        let v = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-        w.write_sample(v).map_err(|e| e.to_string())?;
-    }
-    w.finalize().map_err(|e| e.to_string())
 }
 
 pub fn handle_bench(args: &BenchArgs) -> Result<(), String> {

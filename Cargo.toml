@@ -1,11 +1,14 @@
 [package]
 name = "kokoro-cli"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
+rust-version = "1.92"
 description = "A native Rust CLI for Kokoro TTS using XDG standards and agent-first design"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/ghchinoy/kokoro-rs"
 readme = "README.md"
+keywords = ["tts", "cli", "kokoro", "onnx", "audio"]
+categories = ["command-line-utilities", "multimedia::audio"]
 
 [features]
 default = []
@@ -14,12 +17,11 @@ mac-acceleration = ["ort/coreml"]
 [dependencies]
 clap = { version = "4.4", features = ["derive", "env"] }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = "1.0.157"
 directories = "5.0"
 hound = "3.5"
 misaki-rs = "0.3.0"
-ort = { version = "2.0.0-rc.9", features = ["ndarray"] }
-ndarray = "0.15"
-anyhow = "1.0"
+ort = "2.0.0-rc.15"
+anyhow = "1.0.105"
 shh = "1.0.1"
 rodio = "0.17"

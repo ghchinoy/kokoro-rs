@@ -1,12 +1,12 @@
 use anyhow::Result;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, BufReader, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use misaki_rs::{Language, G2P};
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
-use misaki_rs::{G2P, Language};
 
 /// The default sample rate (24000Hz) of the Kokoro model audio output.
 pub const SAMPLE_RATE: u32 = 24000;
@@ -16,6 +16,7 @@ pub const CHANNELS: u16 = 1;
 /// Represents the initialized TTS Engine containing the ONNX session
 /// and the Misaki G2P parser.
 pub struct KokoroEngine {
+    _onnx_env: ort::environment::Environment,
     onnx_session: Session,
     g2p: G2P,
     vocab: HashMap<char, i64>,
@@ -40,8 +41,13 @@ impl KokoroEngine {
 
         // WIRING STEP 3: Initialize the ORT ONNX Session
         println!("  -> [Ort] Loading ONNX model from {:?}...", model_path);
-        
-        let mut builder = Session::builder()
+
+        let onnx_env = ort::init()
+            .with_name("kokoro")
+            .build()
+            .map_err(|e| anyhow::anyhow!("Ort environment error: {:?}", e))?;
+
+        let mut builder = Session::builder(&onnx_env)
             .map_err(|e| anyhow::anyhow!("Ort builder error: {:?}", e))?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|e| anyhow::anyhow!("Ort optimization error: {:?}", e))?
@@ -52,7 +58,7 @@ impl KokoroEngine {
         {
             println!("  -> [Ort] Registering CoreML Execution Provider...");
             builder = builder
-                .with_execution_providers([ort::execution_providers::CoreMLExecutionProvider::default().build()])
+                .with_execution_providers([ort::ep::CoreML::default().build()])
                 .map_err(|e| anyhow::anyhow!("Failed to register CoreML: {:?}", e))?;
         }
 
@@ -65,6 +71,7 @@ impl KokoroEngine {
         };
 
         Ok(Self {
+            _onnx_env: onnx_env,
             onnx_session,
             g2p,
             vocab,
@@ -79,20 +86,32 @@ impl KokoroEngine {
     }
 
     /// Generates raw float32 audio samples from input text.
-    pub fn generate_audio(&mut self, text: &str, voice_id: u32, speed: f32, verbose: bool) -> Result<Vec<f32>> {
+    pub fn generate_audio(
+        &mut self,
+        text: &str,
+        voice_id: u32,
+        speed: f32,
+        verbose: bool,
+    ) -> Result<Vec<f32>> {
         let full_phonemes = self.text_to_phonemes(text)?;
         println!("  -> [Misaki-rs] Phonemes: {}", full_phonemes);
-        
+
         self.generate_audio_from_phonemes(&full_phonemes, voice_id, speed, verbose)
     }
 
     /// Generates raw float32 audio samples directly from raw phonemes.
-    pub fn generate_audio_from_phonemes(&mut self, phonemes: &str, voice_id: u32, speed: f32, verbose: bool) -> Result<Vec<f32>> {
+    pub fn generate_audio_from_phonemes(
+        &mut self,
+        phonemes: &str,
+        voice_id: u32,
+        speed: f32,
+        verbose: bool,
+    ) -> Result<Vec<f32>> {
         // STEP 2: Map phonemes to integer tokens using our vocabulary
         // Kokoro sequences must begin and end with 0 (which acts as BOS/EOS/PAD)
         let mut token_ids: Vec<i64> = Vec::with_capacity(phonemes.chars().count() + 2);
         token_ids.push(0); // BOS
-        
+
         let mut unmapped = Vec::new();
         for c in phonemes.chars() {
             if let Some(&id) = self.vocab.get(&c) {
@@ -112,20 +131,26 @@ impl KokoroEngine {
     }
 
     /// Generates raw float32 audio samples from token IDs.
-    pub fn generate_audio_from_tokens(&mut self, token_ids: Vec<i64>, voice_id: u32, speed: f32, verbose: bool) -> Result<Vec<f32>> {
+    pub fn generate_audio_from_tokens(
+        &mut self,
+        token_ids: Vec<i64>,
+        voice_id: u32,
+        speed: f32,
+        verbose: bool,
+    ) -> Result<Vec<f32>> {
         let token_len = token_ids.len();
 
         // STEP 3: Extract the specific Voice Embedding tensor from voices.bin
         // Each voice consists of 510 styles (based on token length) of 256 floats each.
         // Total floats per voice = 510 * 256 = 130,560 floats = 522,240 bytes.
         println!("  -> [Ort] Extracting voice tensor for ID {}...", voice_id);
-        let style_index = std::cmp::min(token_len, 509); 
+        let style_index = std::cmp::min(token_len, 509);
         let voice_byte_offset = (voice_id as u64) * 522_240; // 510 * 256 * 4 bytes
         let style_byte_offset = voice_byte_offset + ((style_index as u64) * 256 * 4);
 
         let mut f = File::open(&self.voices_bin_path)?;
         f.seek(SeekFrom::Start(style_byte_offset))?;
-        
+
         let mut style_bytes = vec![0u8; 256 * 4];
         f.read_exact(&mut style_bytes)?;
 
@@ -140,18 +165,18 @@ impl KokoroEngine {
         // tokens: [1, sequence_length], Int64
         let tokens_tensor = ort::value::Tensor::from_array(([1, token_len], token_ids))
             .map_err(|e| anyhow::anyhow!("Failed to create tokens tensor: {}", e))?;
-            
+
         // style: [1, 256], Float32
         let style_tensor = ort::value::Tensor::from_array(([1, 256], style_vector))
             .map_err(|e| anyhow::anyhow!("Failed to create style tensor: {}", e))?;
-            
+
         // speed: [1], Float32
         let speed_tensor = ort::value::Tensor::from_array(([1], vec![speed]))
             .map_err(|e| anyhow::anyhow!("Failed to create speed tensor: {}", e))?;
 
         // STEP 5: Execute the ONNX Graph
         println!("  -> [Ort] Executing ONNX Graph...");
-        
+
         let outputs = {
             let _silencer = if !verbose { shh::stderr().ok() } else { None };
             self.onnx_session.run(ort::inputs![
@@ -165,7 +190,10 @@ impl KokoroEngine {
         let audio_tensor = outputs["audio"].try_extract_tensor::<f32>()?;
         let audio_samples = audio_tensor.1.to_vec();
 
-        println!("  -> [Ort] Audio generated successfully! ({} samples)", audio_samples.len());
+        println!(
+            "  -> [Ort] Audio generated successfully! ({} samples)",
+            audio_samples.len()
+        );
         Ok(audio_samples)
     }
 
@@ -240,7 +268,7 @@ fn find_markdown_link(chars: &[char], start: usize) -> Option<(usize, usize, usi
             }
         }
     }
-    
+
     let word_end = word_end?;
     if word_end + 2 < chars.len() && chars[word_end + 1] == '(' {
         let ipa_start = word_end + 2;
@@ -254,28 +282,23 @@ fn find_markdown_link(chars: &[char], start: usize) -> Option<(usize, usize, usi
 }
 
 fn find_closing_slash(chars: &[char], start: usize) -> Option<usize> {
-    chars.iter().skip(start + 1).position(|&c| c == '/').map(|pos| start + 1 + pos)
+    chars
+        .iter()
+        .skip(start + 1)
+        .position(|&c| c == '/')
+        .map(|pos| start + 1 + pos)
 }
 
 fn find_last_word_start(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut idx = bytes.len();
-    while idx > 0 {
-        let c = bytes[idx - 1] as char;
+    let mut word_start = None;
+    for (idx, c) in s.char_indices().rev() {
         if c.is_alphanumeric() || c == '_' || c == '-' {
-            idx -= 1;
+            word_start = Some(idx);
         } else {
             break;
         }
     }
-    if idx < bytes.len() {
-        Some(idx)
-    } else {
-        None
-    }
+    word_start
 }
 
 fn parse_inline_overrides(text: &str) -> Vec<Segment> {
@@ -283,7 +306,7 @@ fn parse_inline_overrides(text: &str) -> Vec<Segment> {
     let mut current_normal = String::new();
     let mut i = 0;
     let chars: Vec<char> = text.chars().collect();
-    
+
     while i < chars.len() {
         if chars[i] == '[' {
             if let Some((_word_end, ipa_start, ipa_end)) = find_markdown_link(&chars, i) {
@@ -304,19 +327,21 @@ fn parse_inline_overrides(text: &str) -> Vec<Segment> {
                 continue;
             }
         }
-        
+
         if chars[i] == '/' {
             if let Some(closing_idx) = find_closing_slash(&chars, i) {
                 let preceding_trimmed = current_normal.trim_end();
-                if !preceding_trimmed.is_empty() && preceding_trimmed.chars().last().unwrap().is_alphanumeric() {
+                if !preceding_trimmed.is_empty()
+                    && preceding_trimmed.chars().last().unwrap().is_alphanumeric()
+                {
                     if let Some(word_start) = find_last_word_start(preceding_trimmed) {
                         let normal_prefix = &preceding_trimmed[..word_start];
                         if !normal_prefix.is_empty() {
                             segments.push(Segment::Normal(normal_prefix.to_string()));
                         }
                         current_normal = String::new();
-                        
-                        let ipa: String = chars[i+1..closing_idx].iter().collect();
+
+                        let ipa: String = chars[i + 1..closing_idx].iter().collect();
                         let decoded_ipa = percent_decode(&ipa);
                         segments.push(Segment::Phonemes(decoded_ipa));
                         i = closing_idx + 1;
@@ -325,22 +350,22 @@ fn parse_inline_overrides(text: &str) -> Vec<Segment> {
                 }
             }
         }
-        
+
         current_normal.push(chars[i]);
         i += 1;
     }
-    
+
     if !current_normal.is_empty() {
         segments.push(Segment::Normal(current_normal));
     }
-    
+
     segments
 }
 
 /// Shared helper to convert text to phonemes with inline overrides using a provided G2P instance.
 fn process_g2p_with_overrides(g2p: &G2P, text: &str) -> Result<String> {
     let segments = parse_inline_overrides(text);
-    
+
     let mut full_phonemes = String::new();
     for segment in segments {
         match segment {
@@ -348,17 +373,23 @@ fn process_g2p_with_overrides(g2p: &G2P, text: &str) -> Result<String> {
                 if chunk.trim().is_empty() {
                     full_phonemes.push_str(&chunk);
                 } else {
-                    let (p, _) = g2p.g2p(&chunk).map_err(|e| anyhow::anyhow!("G2P error: {:?}", e))?;
+                    let (p, _) = g2p
+                        .g2p(&chunk)
+                        .map_err(|e| anyhow::anyhow!("G2P error: {:?}", e))?;
                     let mut p_cleaned = p;
-                    
-                    if chunk.starts_with(char::is_whitespace) && !p_cleaned.starts_with(char::is_whitespace) && !full_phonemes.ends_with(char::is_whitespace) && !full_phonemes.is_empty() {
+
+                    if chunk.starts_with(char::is_whitespace)
+                        && !p_cleaned.starts_with(char::is_whitespace)
+                        && !full_phonemes.ends_with(char::is_whitespace)
+                        && !full_phonemes.is_empty()
+                    {
                         full_phonemes.push(' ');
                     }
-                    
+
                     if full_phonemes.ends_with(char::is_whitespace) {
                         p_cleaned = p_cleaned.trim_start().to_string();
                     }
-                    
+
                     full_phonemes.push_str(&p_cleaned);
                 }
             }
@@ -414,6 +445,20 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_inline_overrides_plain_unicode() {
+        let text = "The café /kæfˈeɪ/ is open.";
+        let segments = parse_inline_overrides(text);
+        assert_eq!(
+            segments,
+            vec![
+                Segment::Normal("The ".to_string()),
+                Segment::Phonemes("kæfˈeɪ".to_string()),
+                Segment::Normal(" is open.".to_string()),
+            ]
+        );
+    }
+
+    #[test]
     fn test_percent_decode() {
         assert_eq!(percent_decode("hello%20world"), "hello world");
         assert_eq!(percent_decode("%CB%88"), "ˈ");
@@ -432,7 +477,7 @@ mod tests {
 
     #[test]
     fn test_cli_dry_run_interactions() {
-        use crate::cli::{SpeakArgs, handle_speak};
+        use crate::cli::{handle_speak, SpeakArgs};
 
         let args = SpeakArgs {
             text: "The [Kokoro](/kˈOkəɹO/) model is fast.".to_string(),

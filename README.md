@@ -123,7 +123,9 @@ kokoro-cli speak "The Kokoro /k%CB%88Ok%C9%99%C9%B9O/ model is fast." --play
 
 ## 3. Local Development Setup
 
-To clone the repository and build or run the CLI during local development:
+### Building from Source
+
+Local development requires **Rust 1.92+** and **CMake** (see [Prerequisites](#prerequisites)). To clone the repository and build or run the CLI locally:
 
 ```bash
 # 1. Clone the repository
