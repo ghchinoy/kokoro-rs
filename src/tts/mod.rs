@@ -198,25 +198,28 @@ impl KokoroEngine {
         Ok(audio_samples)
     }
 
-    /// Loads the tokens.txt mapping (e.g., `a 43`) into a HashMap
-    fn load_vocab(path: &Path) -> Result<HashMap<char, i64>> {
-        let file = File::open(path)?;
-        let reader = BufReader::new(file);
+    /// Parses Kokoro `tokens.txt` lines (`<char> <id>`, including `  16` for space).
+    fn parse_vocab<R: std::io::BufRead>(reader: R) -> Result<HashMap<char, i64>> {
         let mut vocab = HashMap::new();
-
-        use std::io::BufRead;
         for line in reader.lines() {
             let line = line?;
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 2 {
-                // The character is the first part, the integer ID is the second
-                let c = parts[0].chars().next().unwrap();
-                if let Ok(id) = parts[1].parse::<i64>() {
+            let line = line.trim_end();
+            if let Some((tok, id_str)) = line.rsplit_once(' ') {
+                let mut chars = tok.chars();
+                if let (Some(c), None, Ok(id)) =
+                    (chars.next(), chars.next(), id_str.trim().parse::<i64>())
+                {
                     vocab.insert(c, id);
                 }
             }
         }
         Ok(vocab)
+    }
+
+    /// Loads the tokens.txt mapping (e.g., `a 43`, `  16`) into a HashMap
+    fn load_vocab(path: &Path) -> Result<HashMap<char, i64>> {
+        let file = File::open(path)?;
+        Self::parse_vocab(BufReader::new(file))
     }
 }
 
@@ -416,6 +419,25 @@ pub fn g2p_text_to_phonemes(text: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_load_vocab_parses_space_standard_and_ipa_tokens() {
+        let sample = ", 3\n. 4\n  16\n\u{0303} 17\na 43\nˈ 156\n\n";
+        let path =
+            std::env::temp_dir().join(format!("kokoro_test_tokens_{}.txt", std::process::id()));
+        std::fs::write(&path, sample).unwrap();
+
+        let vocab = KokoroEngine::load_vocab(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(vocab.get(&' '), Some(&16));
+        assert_eq!(vocab.get(&'a'), Some(&43));
+        assert_eq!(vocab.get(&'ˈ'), Some(&156));
+        assert_eq!(vocab.get(&'\u{0303}'), Some(&17));
+        assert_eq!(vocab.get(&','), Some(&3));
+        assert_eq!(vocab.get(&'.'), Some(&4));
+        assert_eq!(vocab.len(), 6);
+    }
 
     #[test]
     fn test_parse_inline_overrides_markdown() {

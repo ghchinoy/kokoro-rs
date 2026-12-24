@@ -1,6 +1,6 @@
 [package]
 name = "kokoro-cli"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 rust-version = "1.92"
 description = "A native Rust CLI for Kokoro TTS using XDG standards and agent-first design"
