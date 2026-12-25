@@ -9,6 +9,7 @@ use std::fs; // The standard filesystem module.
 use std::path::{Path, PathBuf}; // PathBuf is a dynamically sized, mutable path type (like String, but for file paths).
 
 pub mod bench;
+pub mod serve;
 
 /// A native Rust CLI tool for running Kokoro TTS locally.
 ///
@@ -48,6 +49,13 @@ pub enum Commands {
     /// Emits one `RESULT {json}` line per request with total and first-sentence
     /// synthesis times.
     Bench(BenchArgs),
+
+    /// Persistent warm worker mode (JSON-lines over stdin/stdout)
+    ///
+    /// Loads the ONNX model once, emits `RESULT {"kind":"ready",...}`, then reads
+    /// one JSON synthesis request per line on stdin and emits one `RESULT {json}`
+    /// line per request on stdout until EOF.
+    Serve(ServeArgs),
 }
 
 #[derive(Args, Debug)]
@@ -55,7 +63,20 @@ pub struct BenchArgs {
     #[arg(short, long, env = "KOKORO_MODEL_DIR")]
     pub model_dir: Option<String>,
 
-    /// Default voice when a request omits one
+    /// Default voice (single ID/name or weighted blend like 'ef_dora:0.7,bf_emma:0.3')
+    #[arg(short, long, default_value = "0")]
+    pub voice: String,
+
+    #[arg(long, default_value_t = false)]
+    pub verbose: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ServeArgs {
+    #[arg(short, long, env = "KOKORO_MODEL_DIR")]
+    pub model_dir: Option<String>,
+
+    /// Default voice when a request omits one (supports single voice or blend syntax)
     #[arg(short, long, default_value = "0")]
     pub voice: String,
 
@@ -298,16 +319,21 @@ pub fn handle_setup(args: &SetupArgs) -> Result<(), String> {
     Ok(())
 }
 
-/// Resolves a voice given as a numeric ID or a (case-insensitive) name,
-/// preferring an exact name match and falling back to a unique substring match.
-pub fn resolve_voice_id(dir: &Path, voice: &str) -> Result<u32, String> {
+/// Loads `voices.json` from the model directory, falling back to the embedded v1.0 metadata.
+pub fn load_voices_meta(dir: &Path) -> Result<Vec<VoiceMeta>, String> {
     let voices_json = dir.join("voices.json");
     let data = fs::read_to_string(&voices_json)
         .unwrap_or_else(|_| include_str!("../../assets/voices.json").to_string());
+    serde_json::from_str(&data).map_err(|e| format!("Failed to parse voices.json: {}", e))
+}
 
-    let voices: Vec<VoiceMeta> =
-        serde_json::from_str(&data).map_err(|e| format!("Failed to parse voices.json: {}", e))?;
-
+/// Resolves a single voice token given as a numeric ID or (case-insensitive) name
+/// against pre-loaded voice metadata, preferring exact match then unique substring.
+pub fn resolve_voice_id_in(voices: &[VoiceMeta], voice: &str) -> Result<u32, String> {
+    let voice = voice.trim();
+    if voice.is_empty() {
+        return Err("Voice name/ID cannot be empty".to_string());
+    }
     if let Ok(id) = voice.parse::<u32>() {
         return Ok(id);
     }
@@ -342,6 +368,92 @@ pub fn resolve_voice_id(dir: &Path, voice: &str) -> Result<u32, String> {
     }
 }
 
+/// Parses and resolves a single voice or weighted blend specification:
+/// - Single voice: `"ef_dora"`, `"28"`
+/// - Weighted blend: `"ef_dora:0.7,bf_emma:0.3"` or `"ef_dora:7+bf_emma:3"`
+/// - Equal-weight blend: `"ef_dora,bf_emma"` or `"ef_dora+bf_emma"`
+pub fn resolve_voice_blend_in(
+    voices: &[VoiceMeta],
+    spec: &str,
+) -> Result<crate::tts::VoiceBlend, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("Voice specification cannot be empty".to_string());
+    }
+
+    let raw_parts: Vec<&str> = trimmed.split([',', '+']).collect();
+    if raw_parts.len() > crate::tts::MAX_BLEND_COMPONENTS {
+        return Err(format!(
+            "Voice blend supports at most {} components (got {})",
+            crate::tts::MAX_BLEND_COMPONENTS,
+            raw_parts.len()
+        ));
+    }
+
+    let mut components = Vec::with_capacity(raw_parts.len());
+    let mut has_weighted = false;
+    let mut has_unweighted = false;
+
+    for raw in raw_parts {
+        let part = raw.trim();
+        if part.is_empty() {
+            return Err(format!(
+                "Invalid voice specification '{}': empty voice component",
+                spec
+            ));
+        }
+
+        let (voice_tok, weight) = if let Some((name_part, weight_part)) = part.split_once(':') {
+            has_weighted = true;
+            let weight_str = weight_part.trim();
+            if weight_str.is_empty() || weight_str.contains(':') {
+                return Err(format!(
+                    "Invalid voice weight in '{}': expected '<voice>:<positive_number>'",
+                    part
+                ));
+            }
+            let w: f32 = weight_str.parse().map_err(|_| {
+                format!(
+                    "Invalid voice weight '{}' in '{}': expected a finite positive number",
+                    weight_str, part
+                )
+            })?;
+            if !w.is_finite() || w <= 0.0 {
+                return Err(format!(
+                    "Invalid voice weight '{}' in '{}': weight must be finite and > 0",
+                    weight_str, part
+                ));
+            }
+            (name_part.trim(), w)
+        } else {
+            has_unweighted = true;
+            (part, 1.0)
+        };
+
+        let id = resolve_voice_id_in(voices, voice_tok)?;
+        components.push((id, weight));
+    }
+
+    if has_weighted && has_unweighted {
+        return Err(format!(
+            "Invalid voice blend '{}': either specify ':weight' for every component or omit weights for equal blending",
+            spec
+        ));
+    }
+
+    if components.len() == 1 {
+        return Ok(crate::tts::VoiceBlend::single(components[0].0));
+    }
+
+    crate::tts::VoiceBlend::new(components).map_err(|e| e.to_string())
+}
+
+/// Convenience wrapper that loads `voices.json` from `dir` and resolves a voice or blend spec.
+pub fn resolve_voice_blend(dir: &Path, spec: &str) -> Result<crate::tts::VoiceBlend, String> {
+    let voices = load_voices_meta(dir)?;
+    resolve_voice_blend_in(&voices, spec)
+}
+
 pub fn handle_speak(args: &SpeakArgs) -> Result<(), String> {
     if args.dry_run {
         let phonemes = if args.phonemes {
@@ -352,6 +464,13 @@ pub fn handle_speak(args: &SpeakArgs) -> Result<(), String> {
         };
         println!("{}", phonemes);
         return Ok(());
+    }
+
+    if !args.speed.is_finite() || args.speed <= 0.0 {
+        return Err(format!(
+            "Invalid speed {}: must be finite and > 0",
+            args.speed
+        ));
     }
 
     let dir = get_default_model_dir(&args.model_dir);
@@ -365,7 +484,7 @@ pub fn handle_speak(args: &SpeakArgs) -> Result<(), String> {
         return Err(format!("Model directory not found: {:?}", dir));
     }
 
-    let voice_id = resolve_voice_id(&dir, &args.voice)?;
+    let voice = resolve_voice_blend(&dir, &args.voice)?;
 
     println!(
         "\x1b[34mInitializing TTS with model from {:?}...\x1b[0m",
@@ -376,15 +495,12 @@ pub fn handle_speak(args: &SpeakArgs) -> Result<(), String> {
     let mut engine = crate::tts::KokoroEngine::new(&dir, args.verbose)
         .map_err(|e| format!("Failed to initialize TTS engine: {}", e))?;
 
-    println!(
-        "\x1b[34mGenerating audio for voice ID {}...\x1b[0m",
-        voice_id
-    );
+    println!("\x1b[34mGenerating audio for voice {}...\x1b[0m", voice);
 
     let audio_samples = if args.phonemes {
-        engine.generate_audio_from_phonemes(&args.text, voice_id, args.speed, args.verbose)
+        engine.generate_audio_from_phonemes(&args.text, &voice, args.speed, args.verbose)
     } else {
-        engine.generate_audio(&args.text, voice_id, args.speed, args.verbose)
+        engine.generate_audio(&args.text, &voice, args.speed, args.verbose)
     }
     .map_err(|e| format!("Failed to generate audio: {}", e))?;
 
@@ -483,4 +599,74 @@ pub fn handle_languages(args: &LanguagesArgs) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn embedded_voices() -> Vec<VoiceMeta> {
+        serde_json::from_str(include_str!("../../assets/voices.json")).unwrap()
+    }
+
+    #[test]
+    fn test_resolve_voice_blend_single_and_weighted() {
+        let voices = embedded_voices();
+
+        // Single voice by name and numeric ID
+        let single_name = resolve_voice_blend_in(&voices, "ef_dora").unwrap();
+        assert_eq!(single_name.components(), &[(28, 1.0)]);
+
+        let single_id = resolve_voice_blend_in(&voices, "28").unwrap();
+        assert_eq!(single_id.components(), &[(28, 1.0)]);
+
+        // Weighted blend (normalized to 1.0)
+        let weighted = resolve_voice_blend_in(&voices, "ef_dora:0.7,bf_emma:0.3").unwrap();
+        assert_eq!(weighted.components().len(), 2);
+        assert_eq!(weighted.components()[0].0, 28);
+        assert!((weighted.components()[0].1 - 0.7).abs() < 1e-6);
+        assert_eq!(weighted.components()[1].0, 21);
+        assert!((weighted.components()[1].1 - 0.3).abs() < 1e-6);
+
+        // Arbitrary positive weights normalized
+        let scaled = resolve_voice_blend_in(&voices, "ef_dora:7, bf_emma:3").unwrap();
+        assert_eq!(scaled.components()[0].0, 28);
+        assert!((scaled.components()[0].1 - 0.7).abs() < 1e-6);
+        assert_eq!(scaled.components()[1].0, 21);
+        assert!((scaled.components()[1].1 - 0.3).abs() < 1e-6);
+
+        // Equal-weight comma and plus shorthands
+        let eq_comma = resolve_voice_blend_in(&voices, "ef_dora,bf_emma").unwrap();
+        assert_eq!(eq_comma.components(), &[(28, 0.5), (21, 0.5)]);
+
+        let eq_plus = resolve_voice_blend_in(&voices, "ef_dora+bf_emma").unwrap();
+        assert_eq!(eq_plus.components(), &[(28, 0.5), (21, 0.5)]);
+    }
+
+    #[test]
+    fn test_resolve_voice_blend_invalid_specs() {
+        let voices = embedded_voices();
+
+        // Empty / malformed separators
+        assert!(resolve_voice_blend_in(&voices, "").is_err());
+        assert!(resolve_voice_blend_in(&voices, "   ").is_err());
+        assert!(resolve_voice_blend_in(&voices, "ef_dora,").is_err());
+        assert!(resolve_voice_blend_in(&voices, ",ef_dora").is_err());
+        assert!(resolve_voice_blend_in(&voices, "ef_dora++bf_emma").is_err());
+
+        // Mixed weighted and unweighted rejected
+        assert!(resolve_voice_blend_in(&voices, "ef_dora:0.7,bf_emma").is_err());
+
+        // Invalid weights
+        assert!(resolve_voice_blend_in(&voices, "ef_dora:0,bf_emma:1").is_err());
+        assert!(resolve_voice_blend_in(&voices, "ef_dora:-0.5,bf_emma:1").is_err());
+        assert!(resolve_voice_blend_in(&voices, "ef_dora:NaN,bf_emma:1").is_err());
+        assert!(resolve_voice_blend_in(&voices, "ef_dora:inf,bf_emma:1").is_err());
+        assert!(resolve_voice_blend_in(&voices, "ef_dora:abc").is_err());
+        assert!(resolve_voice_blend_in(&voices, "ef_dora:0.5:0.5").is_err());
+
+        // Unknown voice & > 8 components
+        assert!(resolve_voice_blend_in(&voices, "ef_dora:0.5,nonexistent:0.5").is_err());
+        assert!(resolve_voice_blend_in(&voices, "0,1,2,3,4,5,6,7,8").is_err());
+    }
 }

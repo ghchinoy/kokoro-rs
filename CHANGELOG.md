@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-24
+
+### Added
+
+- Add `kokoro-cli serve` persistent warm worker subcommand speaking JSON-lines over stdin/stdout (`RESULT {"kind":"ready",...}` handshake, per-request `phonemes`, `voice`, `speed`, `out`, single-pass synthesis, error recovery without worker exit, and clean EOF shutdown) `[kokoro-rs-p52]`.
+- Add weighted voice style-vector blending (`--voice 'ef_dora:0.7,bf_emma:0.3'`, equal-weight `a,b` / `a+b`, up to 8 voices with automatic weight normalization and duplicate merging) across `speak`, `serve`, and `bench` `[kokoro-rs-et0]`.
+
+### Changed
+
+- **Performance:** Lazily initialize the `misaki-rs` G2P engine (`OnceCell`) on the first non-phoneme request, reducing cold-start latency and memory footprint for `phonemes: true` workers.
+- **Performance:** Reuse an open `voices.bin` file handle inside `KokoroEngine` with bounds checking on voice IDs, and load `voices.json` once at startup in `serve` and `bench`.
+- Validate ONNX token sequence length (`<= 512` including BOS/EOS) and use panic-free output tensor lookup (`outputs.get("audio")`).
+
 ## [0.2.2] - 2026-12-24
 
 ### Fixed
@@ -76,7 +89,8 @@ _Initial crates.io release._
 - Native Rust CLI (`kokoro-cli`) with `setup`, `speak`, `voices`, and `languages` subcommands `[kokoro-rs-9fq]`, `[kokoro-rs-s66]`.
 - Native ONNX Runtime (`ort`) inference and `misaki-rs` G2P pipeline with optional `mac-acceleration` CoreML feature.
 
-[Unreleased]: https://github.com/ghchinoy/kokoro-rs/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/ghchinoy/kokoro-rs/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/ghchinoy/kokoro-rs/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/ghchinoy/kokoro-rs/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/ghchinoy/kokoro-rs/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/ghchinoy/kokoro-rs/compare/v0.1.3...v0.2.0

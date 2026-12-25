@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, Write};
 use std::time::Instant;
 
-use super::{get_default_model_dir, resolve_voice_id, write_wav, BenchArgs};
+use super::{
+    get_default_model_dir, load_voices_meta, resolve_voice_blend_in, write_wav, BenchArgs,
+};
 
 #[derive(Deserialize)]
 struct BenchRequest {
@@ -115,6 +117,8 @@ pub fn handle_bench(args: &BenchArgs) -> Result<(), String> {
         ));
     }
 
+    let voices = load_voices_meta(&dir)?;
+
     let t_load = Instant::now();
     let mut engine = crate::tts::KokoroEngine::new(&dir, args.verbose)
         .map_err(|e| format!("Failed to initialize TTS engine: {}", e))?;
@@ -139,25 +143,25 @@ pub fn handle_bench(args: &BenchArgs) -> Result<(), String> {
             }
         };
         let mut res = BenchResult::new("synth", req.id.clone());
-        let voice = req.voice.clone().unwrap_or_else(|| args.voice.clone());
+        let voice_spec = req.voice.clone().unwrap_or_else(|| args.voice.clone());
         let speed = req.speed.unwrap_or(1.0);
 
         let outcome = (|| -> Result<(), String> {
-            let voice_id = resolve_voice_id(&dir, &voice)?;
+            let voice = resolve_voice_blend_in(&voices, &voice_spec)?;
             let sentences = split_sentences(&req.text);
             res.sentences = Some(sentences.len());
 
             if sentences.len() > 1 {
                 let t = Instant::now();
                 engine
-                    .generate_audio(&sentences[0], voice_id, speed, args.verbose)
+                    .generate_audio(&sentences[0], &voice, speed, args.verbose)
                     .map_err(|e| e.to_string())?;
                 res.first_sentence_ms = Some(ms(t));
             }
 
             let t = Instant::now();
             let audio = engine
-                .generate_audio(&req.text, voice_id, speed, args.verbose)
+                .generate_audio(&req.text, &voice, speed, args.verbose)
                 .map_err(|e| e.to_string())?;
             res.total_ms = Some(ms(t));
             if res.first_sentence_ms.is_none() {

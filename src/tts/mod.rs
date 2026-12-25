@@ -1,8 +1,10 @@
 use anyhow::Result;
+use std::cell::OnceCell;
 use std::collections::HashMap;
+use std::fmt;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use misaki_rs::{Language, G2P};
 use ort::session::builder::GraphOptimizationLevel;
@@ -12,35 +14,206 @@ use ort::session::Session;
 pub const SAMPLE_RATE: u32 = 24000;
 /// The number of channels (1 = mono) of the Kokoro model audio output.
 pub const CHANNELS: u16 = 1;
+/// Maximum number of voice components allowed in a single blended voice spec.
+pub const MAX_BLEND_COMPONENTS: usize = 8;
+/// Maximum ONNX token sequence length (510 phoneme tokens + BOS + EOS).
+pub const MAX_SEQUENCE_TOKENS: usize = 512;
+
+const STYLE_DIM: usize = 256;
+const STYLES_PER_VOICE: usize = 510;
+const BYTES_PER_STYLE: u64 = (STYLE_DIM * 4) as u64;
+const BYTES_PER_VOICE: u64 = (STYLES_PER_VOICE as u64) * BYTES_PER_STYLE;
+
+/// A validated, normalized linear blend of one or more Kokoro voice IDs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoiceBlend {
+    components: Vec<(u32, f32)>,
+}
+
+impl VoiceBlend {
+    /// Creates a single-voice blend with exact weight `1.0`.
+    pub fn single(voice_id: u32) -> Self {
+        Self {
+            components: vec![(voice_id, 1.0)],
+        }
+    }
+
+    /// Validates, deduplicates, and normalizes `(voice_id, weight)` pairs so
+    /// their weights sum to `1.0`.
+    pub fn new(raw_components: Vec<(u32, f32)>) -> Result<Self> {
+        if raw_components.is_empty() {
+            anyhow::bail!("Voice blend must contain at least one voice");
+        }
+        if raw_components.len() > MAX_BLEND_COMPONENTS {
+            anyhow::bail!(
+                "Voice blend supports at most {} components (got {})",
+                MAX_BLEND_COMPONENTS,
+                raw_components.len()
+            );
+        }
+
+        let mut merged: Vec<(u32, f32)> = Vec::with_capacity(raw_components.len());
+        let mut total_weight: f64 = 0.0;
+        for (id, weight) in raw_components {
+            if !weight.is_finite() || weight <= 0.0 {
+                anyhow::bail!(
+                    "Invalid voice weight {} for voice ID {}: weight must be finite and > 0",
+                    weight,
+                    id
+                );
+            }
+            total_weight += weight as f64;
+            if let Some(existing) = merged
+                .iter_mut()
+                .find(|(existing_id, _)| *existing_id == id)
+            {
+                existing.1 += weight;
+            } else {
+                merged.push((id, weight));
+            }
+        }
+
+        if !total_weight.is_finite() || total_weight <= 0.0 {
+            anyhow::bail!("Voice blend total weight must be finite and > 0");
+        }
+
+        if merged.len() == 1 {
+            merged[0].1 = 1.0;
+        } else {
+            for (_, w) in &mut merged {
+                *w = (*w as f64 / total_weight) as f32;
+            }
+        }
+
+        Ok(Self { components: merged })
+    }
+
+    /// Returns the normalized `(voice_id, weight)` pairs.
+    pub fn components(&self) -> &[(u32, f32)] {
+        &self.components
+    }
+}
+
+impl fmt::Display for VoiceBlend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.components.len() == 1 {
+            write!(f, "{}", self.components[0].0)
+        } else {
+            for (idx, (id, weight)) in self.components.iter().enumerate() {
+                if idx > 0 {
+                    write!(f, ",")?;
+                }
+                write!(f, "{}:{:.3}", id, weight)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Reads and linearly blends 256-dim little-endian f32 style vectors from a `voices.bin` stream.
+fn read_blended_style<R: Read + Seek>(
+    reader: &mut R,
+    voice_count: u64,
+    blend: &VoiceBlend,
+    token_len: usize,
+) -> Result<Vec<f32>> {
+    let style_index = std::cmp::min(token_len, STYLES_PER_VOICE - 1);
+    let mut style_bytes = [0u8; STYLE_DIM * 4];
+
+    if let &[(voice_id, _)] = blend.components() {
+        if (voice_id as u64) >= voice_count {
+            anyhow::bail!(
+                "Voice ID {} out of range (voices.bin contains {} voices)",
+                voice_id,
+                voice_count
+            );
+        }
+        let offset = (voice_id as u64) * BYTES_PER_VOICE + (style_index as u64) * BYTES_PER_STYLE;
+        reader.seek(SeekFrom::Start(offset))?;
+        reader.read_exact(&mut style_bytes)?;
+        let style_vector: Vec<f32> = style_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&chunk| f32::from_le_bytes(chunk))
+            .collect();
+        return Ok(style_vector);
+    }
+
+    let mut blended = [0.0f32; STYLE_DIM];
+    for &(voice_id, weight) in blend.components() {
+        if (voice_id as u64) >= voice_count {
+            anyhow::bail!(
+                "Voice ID {} out of range (voices.bin contains {} voices)",
+                voice_id,
+                voice_count
+            );
+        }
+        let offset = (voice_id as u64) * BYTES_PER_VOICE + (style_index as u64) * BYTES_PER_STYLE;
+        reader.seek(SeekFrom::Start(offset))?;
+        reader.read_exact(&mut style_bytes)?;
+        for (dst, &chunk) in blended
+            .iter_mut()
+            .zip(style_bytes.as_chunks::<4>().0.iter())
+        {
+            *dst += weight * f32::from_le_bytes(chunk);
+        }
+    }
+    Ok(blended.to_vec())
+}
 
 /// Represents the initialized TTS Engine containing the ONNX session
-/// and the Misaki G2P parser.
+/// and a lazily initialized Misaki G2P parser.
 pub struct KokoroEngine {
     _onnx_env: ort::environment::Environment,
     onnx_session: Session,
-    g2p: G2P,
+    g2p: OnceCell<G2P>,
     vocab: HashMap<char, i64>,
-    voices_bin_path: PathBuf,
+    voices_bin_file: File,
+    voice_count: u64,
+    quiet: bool,
 }
 
 impl KokoroEngine {
-    /// Initializes the TTS Engine by loading the Kokoro ONNX model
-    /// and the Misaki G2P phonetic dictionaries.
+    /// Initializes the TTS Engine by loading the Kokoro ONNX model and vocabulary.
+    /// Misaki G2P is initialized lazily on the first non-phoneme request.
     pub fn new(model_dir: &Path, verbose: bool) -> Result<Self> {
+        Self::new_with_options(model_dir, verbose, false)
+    }
+
+    /// Initializes the TTS Engine in quiet mode (suppresses stdout status logs,
+    /// keeping stdout clean for structured protocols such as `kokoro-cli serve`).
+    pub fn new_quiet(model_dir: &Path, verbose: bool) -> Result<Self> {
+        Self::new_with_options(model_dir, verbose, true)
+    }
+
+    fn new_with_options(model_dir: &Path, verbose: bool, quiet: bool) -> Result<Self> {
         let model_path = model_dir.join("model.onnx");
         let voices_bin_path = model_dir.join("voices.bin");
         let tokens_path = model_dir.join("tokens.txt");
 
         // WIRING STEP 1: Load the Vocabulary mapping
-        println!("  -> [Vocab] Loading tokens.txt...");
+        if !quiet {
+            println!("  -> [Vocab] Loading tokens.txt...");
+        }
         let vocab = Self::load_vocab(&tokens_path)?;
 
-        // WIRING STEP 2: Initialize the Misaki G2P engine
-        println!("  -> [Misaki-rs] Initializing G2P engine...");
-        let g2p = G2P::new(Language::EnglishUS); // EnglishUS = American English
+        // WIRING STEP 2: Open voices.bin once for zero-copy style-vector seeks
+        let voices_bin_file = File::open(&voices_bin_path).map_err(|e| {
+            anyhow::anyhow!("Failed to open voices.bin at {:?}: {}", voices_bin_path, e)
+        })?;
+        let voice_count = voices_bin_file.metadata()?.len() / BYTES_PER_VOICE;
+        if voice_count == 0 {
+            anyhow::bail!(
+                "voices.bin at {:?} contains no complete voice embeddings",
+                voices_bin_path
+            );
+        }
 
         // WIRING STEP 3: Initialize the ORT ONNX Session
-        println!("  -> [Ort] Loading ONNX model from {:?}...", model_path);
+        if !quiet {
+            println!("  -> [Ort] Loading ONNX model from {:?}...", model_path);
+        }
 
         let onnx_env = ort::init()
             .with_name("kokoro")
@@ -56,7 +229,9 @@ impl KokoroEngine {
 
         #[cfg(feature = "mac-acceleration")]
         {
-            println!("  -> [Ort] Registering CoreML Execution Provider...");
+            if !quiet {
+                println!("  -> [Ort] Registering CoreML Execution Provider...");
+            }
             builder = builder
                 .with_execution_providers([ort::ep::CoreML::default().build()])
                 .map_err(|e| anyhow::anyhow!("Failed to register CoreML: {:?}", e))?;
@@ -73,37 +248,47 @@ impl KokoroEngine {
         Ok(Self {
             _onnx_env: onnx_env,
             onnx_session,
-            g2p,
+            g2p: OnceCell::new(),
             vocab,
-            voices_bin_path,
+            voices_bin_file,
+            voice_count,
+            quiet,
         })
     }
 
     /// Translates input text into phonemes, taking inline overrides into account,
-    /// utilizing the pre-loaded G2P engine.
+    /// lazily initializing the Misaki G2P engine on first use.
     pub fn text_to_phonemes(&self, text: &str) -> Result<String> {
-        process_g2p_with_overrides(&self.g2p, text)
+        let g2p = self.g2p.get_or_init(|| {
+            if !self.quiet {
+                println!("  -> [Misaki-rs] Initializing G2P engine...");
+            }
+            G2P::new(Language::EnglishUS)
+        });
+        process_g2p_with_overrides(g2p, text)
     }
 
-    /// Generates raw float32 audio samples from input text.
+    /// Generates raw float32 audio samples from input text using a single or blended voice.
     pub fn generate_audio(
         &mut self,
         text: &str,
-        voice_id: u32,
+        voice: &VoiceBlend,
         speed: f32,
         verbose: bool,
     ) -> Result<Vec<f32>> {
         let full_phonemes = self.text_to_phonemes(text)?;
-        println!("  -> [Misaki-rs] Phonemes: {}", full_phonemes);
+        if !self.quiet {
+            println!("  -> [Misaki-rs] Phonemes: {}", full_phonemes);
+        }
 
-        self.generate_audio_from_phonemes(&full_phonemes, voice_id, speed, verbose)
+        self.generate_audio_from_phonemes(&full_phonemes, voice, speed, verbose)
     }
 
-    /// Generates raw float32 audio samples directly from raw phonemes.
+    /// Generates raw float32 audio samples directly from raw phonemes using a single or blended voice.
     pub fn generate_audio_from_phonemes(
         &mut self,
         phonemes: &str,
-        voice_id: u32,
+        voice: &VoiceBlend,
         speed: f32,
         verbose: bool,
     ) -> Result<Vec<f32>> {
@@ -127,40 +312,36 @@ impl KokoroEngine {
         }
         token_ids.push(0); // EOS
 
-        self.generate_audio_from_tokens(token_ids, voice_id, speed, verbose)
+        self.generate_audio_from_tokens(token_ids, voice, speed, verbose)
     }
 
-    /// Generates raw float32 audio samples from token IDs.
+    /// Generates raw float32 audio samples from token IDs using a single or blended voice.
     pub fn generate_audio_from_tokens(
         &mut self,
         token_ids: Vec<i64>,
-        voice_id: u32,
+        voice: &VoiceBlend,
         speed: f32,
         verbose: bool,
     ) -> Result<Vec<f32>> {
         let token_len = token_ids.len();
+        if token_len > MAX_SEQUENCE_TOKENS {
+            anyhow::bail!(
+                "Phoneme sequence too long ({} tokens including BOS/EOS; max {})",
+                token_len,
+                MAX_SEQUENCE_TOKENS
+            );
+        }
 
-        // STEP 3: Extract the specific Voice Embedding tensor from voices.bin
-        // Each voice consists of 510 styles (based on token length) of 256 floats each.
-        // Total floats per voice = 510 * 256 = 130,560 floats = 522,240 bytes.
-        println!("  -> [Ort] Extracting voice tensor for ID {}...", voice_id);
-        let style_index = std::cmp::min(token_len, 509);
-        let voice_byte_offset = (voice_id as u64) * 522_240; // 510 * 256 * 4 bytes
-        let style_byte_offset = voice_byte_offset + ((style_index as u64) * 256 * 4);
-
-        let mut f = File::open(&self.voices_bin_path)?;
-        f.seek(SeekFrom::Start(style_byte_offset))?;
-
-        let mut style_bytes = vec![0u8; 256 * 4];
-        f.read_exact(&mut style_bytes)?;
-
-        // Convert the raw bytes back into f32s (Kokoro weights are little-endian)
-        let style_vector: Vec<f32> = style_bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&chunk| f32::from_le_bytes(chunk))
-            .collect();
+        // STEP 3: Extract (and optionally blend) the 256-dim Voice Embedding tensor from voices.bin
+        if !self.quiet {
+            println!("  -> [Ort] Extracting voice tensor for {}...", voice);
+        }
+        let style_vector = read_blended_style(
+            &mut self.voices_bin_file,
+            self.voice_count,
+            voice,
+            token_len,
+        )?;
 
         // STEP 4: Prepare Input Tensors for ONNX
         // tokens: [1, sequence_length], Int64
@@ -168,7 +349,7 @@ impl KokoroEngine {
             .map_err(|e| anyhow::anyhow!("Failed to create tokens tensor: {}", e))?;
 
         // style: [1, 256], Float32
-        let style_tensor = ort::value::Tensor::from_array(([1, 256], style_vector))
+        let style_tensor = ort::value::Tensor::from_array(([1, STYLE_DIM], style_vector))
             .map_err(|e| anyhow::anyhow!("Failed to create style tensor: {}", e))?;
 
         // speed: [1], Float32
@@ -176,7 +357,9 @@ impl KokoroEngine {
             .map_err(|e| anyhow::anyhow!("Failed to create speed tensor: {}", e))?;
 
         // STEP 5: Execute the ONNX Graph
-        println!("  -> [Ort] Executing ONNX Graph...");
+        if !self.quiet {
+            println!("  -> [Ort] Executing ONNX Graph...");
+        }
 
         let outputs = {
             let _silencer = if !verbose { shh::stderr().ok() } else { None };
@@ -188,13 +371,18 @@ impl KokoroEngine {
         };
 
         // STEP 6: Extract the audio float array
-        let audio_tensor = outputs["audio"].try_extract_tensor::<f32>()?;
+        let audio_output = outputs
+            .get("audio")
+            .ok_or_else(|| anyhow::anyhow!("ONNX model output missing 'audio' tensor"))?;
+        let audio_tensor = audio_output.try_extract_tensor::<f32>()?;
         let audio_samples = audio_tensor.1.to_vec();
 
-        println!(
-            "  -> [Ort] Audio generated successfully! ({} samples)",
-            audio_samples.len()
-        );
+        if !self.quiet {
+            println!(
+                "  -> [Ort] Audio generated successfully! ({} samples)",
+                audio_samples.len()
+            );
+        }
         Ok(audio_samples)
     }
 
@@ -419,6 +607,82 @@ pub fn g2p_text_to_phonemes(text: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_voice_blend_normalization_and_dedup() {
+        let blend = VoiceBlend::new(vec![(28, 7.0), (21, 3.0)]).unwrap();
+        assert_eq!(blend.components().len(), 2);
+        assert_eq!(blend.components()[0].0, 28);
+        assert!((blend.components()[0].1 - 0.7).abs() < 1e-6);
+        assert_eq!(blend.components()[1].0, 21);
+        assert!((blend.components()[1].1 - 0.3).abs() < 1e-6);
+
+        // Duplicate voice IDs merge by summing weights
+        let dedup = VoiceBlend::new(vec![(28, 0.5), (28, 0.5)]).unwrap();
+        assert_eq!(dedup.components(), &[(28, 1.0)]);
+    }
+
+    #[test]
+    fn test_voice_blend_validation_errors() {
+        assert!(VoiceBlend::new(vec![]).is_err());
+        assert!(VoiceBlend::new(vec![(0, 0.0)]).is_err());
+        assert!(VoiceBlend::new(vec![(0, -0.5)]).is_err());
+        assert!(VoiceBlend::new(vec![(0, f32::NAN)]).is_err());
+        assert!(VoiceBlend::new(vec![(0, f32::INFINITY)]).is_err());
+        let too_many: Vec<(u32, f32)> = (0..=MAX_BLEND_COMPONENTS as u32)
+            .map(|i| (i, 1.0))
+            .collect();
+        assert!(VoiceBlend::new(too_many).is_err());
+    }
+
+    #[test]
+    fn test_read_blended_style_identity_and_interpolation() {
+        use std::io::Cursor;
+
+        // Build synthetic 2-voice voices.bin in memory (only populate style index 12)
+        let num_voices = 2u64;
+        let mut buf = vec![0u8; (num_voices * BYTES_PER_VOICE) as usize];
+        let token_len = 12usize;
+        let v0_offset = (token_len as u64 * BYTES_PER_STYLE) as usize;
+        let v1_offset = (BYTES_PER_VOICE + token_len as u64 * BYTES_PER_STYLE) as usize;
+
+        let mut expected_v0 = Vec::with_capacity(STYLE_DIM);
+        for i in 0..STYLE_DIM {
+            let a = (i as f32) * 0.5 + 1.0;
+            let b = -((i as f32) * 0.25) + 10.0;
+            expected_v0.push(a);
+            buf[v0_offset + i * 4..v0_offset + (i + 1) * 4].copy_from_slice(&a.to_le_bytes());
+            buf[v1_offset + i * 4..v1_offset + (i + 1) * 4].copy_from_slice(&b.to_le_bytes());
+        }
+
+        let mut cursor = Cursor::new(buf);
+
+        // Single-voice blend must be bit-for-bit identical to unblended vector
+        let single =
+            read_blended_style(&mut cursor, num_voices, &VoiceBlend::single(0), token_len).unwrap();
+        assert_eq!(single, expected_v0);
+
+        // 2-voice 0.7 / 0.3 linear interpolation
+        let blend = VoiceBlend::new(vec![(0, 0.7), (1, 0.3)]).unwrap();
+        let mixed = read_blended_style(&mut cursor, num_voices, &blend, token_len).unwrap();
+        assert_eq!(mixed.len(), STYLE_DIM);
+        for (i, &val) in mixed.iter().enumerate() {
+            let a = (i as f32) * 0.5 + 1.0;
+            let b = -((i as f32) * 0.25) + 10.0;
+            let want = 0.7 * a + 0.3 * b;
+            assert!(
+                (val - want).abs() < 1e-5,
+                "dim {} mismatch: got {}, want {}",
+                i,
+                val,
+                want
+            );
+        }
+
+        // Out-of-bounds voice ID returns error
+        let oob = read_blended_style(&mut cursor, num_voices, &VoiceBlend::single(2), token_len);
+        assert!(oob.is_err());
+    }
 
     #[test]
     fn test_load_vocab_parses_space_standard_and_ipa_tokens() {

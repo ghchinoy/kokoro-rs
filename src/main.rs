@@ -51,6 +51,12 @@ fn main() {
                 process::exit(1);
             }
         }
+        Commands::Serve(args) => {
+            if let Err(e) = cli::serve::handle_serve(args) {
+                eprintln!("\x1b[31mError: {}\x1b[0m", e);
+                process::exit(1);
+            }
+        }
         Commands::Languages(args) => {
             if let Err(e) = cli::handle_languages(args) {
                 eprintln!("\x1b[31mError: {}\x1b[0m", e);

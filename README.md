@@ -18,8 +18,9 @@ This CLI integrates **`misaki-rs`** (for exact Python pipeline 1:1 phonetic pari
 - [2. Quick Start / Usage](#2-quick-start--usage)
   - [Model Setup](#1-model-setup)
   - [Generate Speech](#2-generate-speech)
-  - [Benchmark Mode (`bench`)](#3-benchmark-mode-bench)
-  - [Inline Phonetic Overrides](#4-inline-phonetic-overrides)
+  - [Persistent Warm Worker (`serve`)](#3-persistent-warm-worker-serve)
+  - [Benchmark Mode (`bench`)](#4-benchmark-mode-bench)
+  - [Inline Phonetic Overrides](#5-inline-phonetic-overrides)
 - [3. Local Development Setup](#3-local-development-setup)
   - [Building from Source](#building-from-source)
 - [4. Maintainer Publish Process](#4-maintainer-publish-process)
@@ -77,17 +78,36 @@ kokoro-cli setup
 Generate a high-quality speech `.wav` file in a single command. You can select voices by ID or Name:
 
 ```bash
-# Using a Voice ID (e.g. 0 for Bella)
+# Using a Voice ID (e.g. 0 for af_alloy)
 kokoro-cli speak "Hello, world! This is a test of the CLI." --voice 0 --out hello.wav
 
-# Or using a Voice Name substring (e.g. af_bella)
+# Using a Voice Name substring (e.g. af_bella)
 kokoro-cli speak "Hello, world! Auto-playing this audio." --voice af_bella --play
+
+# Weighted or equal-weight voice blending (works in speak, serve, and bench)
+kokoro-cli speak "Custom blended voice." --voice "ef_dora:0.7,bf_emma:0.3" --out blend.wav
+kokoro-cli speak "Equal blend." --voice "ef_dora+bf_emma" --out equal.wav
 ```
 
+* **Voice Blending**: Combine up to 8 voices by interpolating their 256-dim style vectors (`a:w1,b:w2` with positive weights normalized to 1.0, or equal-weight `a,b` / `a+b`).
 * **Play Directly**: Pass the `--play` flag to automatically stream the audio to your system speakers immediately upon generation!
 * **Fast G2P Preview**: Pass `--dry-run` (or `--phonemes-only`) to instantaneously preview the resulting phonetic IPA layout on your console without running the ONNX neural network session.
 
-### 3. Benchmark Mode (`bench`)
+### 3. Persistent Warm Worker (`serve`)
+
+For low-latency services and batch pipelines, `kokoro-cli serve` loads the ONNX model once, prints a `RESULT {"kind":"ready",...}` handshake, and synthesizes one JSON request per line from stdin until EOF:
+
+```bash
+printf '%s\n' \
+  '{"id":"req-1","text":"naˈmaːɾiɛ!","phonemes":true,"voice":"ef_dora:0.7,bf_emma:0.3","speed":0.85,"out":"/tmp/out.wav"}' \
+  | kokoro-cli serve --voice ef_dora
+# RESULT {"kind":"ready","id":"ready","ok":true,"load_ms":1765.7,"sample_rate":24000}
+# RESULT {"kind":"synth","id":"req-1","ok":true,"total_ms":314.1,"audio_s":1.35,"sample_rate":24000,"out":"/tmp/out.wav"}
+```
+
+Request fields: `text`, `out` (required), plus optional `id`, `phonemes` (bool, default `false`), `voice` (single or blended; defaults to `--voice`), and `speed` (finite `0.5..=2.0`, default `1.0`). Malformed or invalid requests emit `ok: false` without terminating the worker; clean EOF exits `0`.
+
+### 4. Benchmark Mode (`bench`)
 
 For external benchmark harnesses: `kokoro-cli bench` loads the model once
 (and times the load), then reads one JSON request per line on stdin and
@@ -107,7 +127,7 @@ the time to synthesize only the first sentence, which approximates the time
 to first audio of a front end that splits text into sentences (Kokoro itself
 doesn't stream). It equals `total_ms` for single-sentence input.
 
-### 4. Inline Phonetic Overrides
+### 5. Inline Phonetic Overrides
 
 Pronounce rare names or non-English words by specifying their exact IPA pronunciation inline using Markdown link style `[word](/ipa/)` or plain slash style `word /ipa/`:
 
